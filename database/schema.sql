@@ -1,5 +1,6 @@
--- Skema SQL Referensi untuk Aplikasi MKC CBT (Node.js)
--- Aplikasi secara otomatis membuat dan mengelola database SQLite Node.js bawaan (data/mkc_cbt.db).
+-- Skema PostgreSQL (Supabase) untuk Aplikasi MKC CBT
+-- Anda dapat menjalankan skema ini melalui SQL Editor di supabase.com,
+-- atau langsung menjalankan server dengan DATABASE_URL terisi (tabel dibuat otomatis saat startup).
 
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
@@ -11,7 +12,7 @@ CREATE TABLE IF NOT EXISTS users (
   class_name TEXT NOT NULL DEFAULT '',
   password_hash TEXT,
   access_pin TEXT,
-  created_at TIMESTAMP NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS school_settings (
@@ -20,7 +21,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
   exam_theme TEXT NOT NULL DEFAULT 'Tes Akhir Semester',
   academic_year TEXT NOT NULL DEFAULT 'Tahun Pelajaran 2026/2027',
   footer_text TEXT NOT NULL DEFAULT '© Fikrul MKC · MKC CBT',
-  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS questions (
@@ -34,8 +35,8 @@ CREATE TABLE IF NOT EXISTS questions (
   correct_answer TEXT NOT NULL,
   points DOUBLE PRECISION NOT NULL DEFAULT 10,
   difficulty TEXT NOT NULL DEFAULT 'sedang',
-  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS exams (
@@ -46,8 +47,8 @@ CREATE TABLE IF NOT EXISTS exams (
   exam_code TEXT NOT NULL UNIQUE,
   description TEXT NOT NULL DEFAULT '',
   duration_minutes INTEGER NOT NULL DEFAULT 60,
-  start_time TIMESTAMP NOT NULL,
-  end_time TIMESTAMP NOT NULL,
+  start_time TIMESTAMPTZ NOT NULL,
+  end_time TIMESTAMPTZ NOT NULL,
   question_count INTEGER NOT NULL DEFAULT 10,
   kkm INTEGER NOT NULL DEFAULT 75,
   shuffle_questions BOOLEAN NOT NULL DEFAULT TRUE,
@@ -62,7 +63,7 @@ CREATE TABLE IF NOT EXISTS exams (
   violation_action TEXT NOT NULL DEFAULT 'suspend',
   proctor_pin TEXT NOT NULL DEFAULT '998877',
   target_classes_json TEXT NOT NULL DEFAULT '[]',
-  created_at TIMESTAMP NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS exam_questions (
@@ -78,10 +79,10 @@ CREATE TABLE IF NOT EXISTS exam_sessions (
   student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   status TEXT NOT NULL DEFAULT 'in_progress',
   question_order_json TEXT NOT NULL,
-  started_at TIMESTAMP NOT NULL DEFAULT NOW(),
-  server_end_time TIMESTAMP NOT NULL,
-  submitted_at TIMESTAMP,
-  last_saved_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  server_end_time TIMESTAMPTZ NOT NULL,
+  submitted_at TIMESTAMPTZ,
+  last_saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   violation_count INTEGER NOT NULL DEFAULT 0,
   auto_score DOUBLE PRECISION NOT NULL DEFAULT 0,
   essay_score DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -100,7 +101,7 @@ CREATE TABLE IF NOT EXISTS student_answers (
   auto_points DOUBLE PRECISION NOT NULL DEFAULT 0,
   manual_points DOUBLE PRECISION NOT NULL DEFAULT 0,
   is_correct BOOLEAN,
-  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS violation_logs (
@@ -111,5 +112,13 @@ CREATE TABLE IF NOT EXISTS violation_logs (
   violation_type TEXT NOT NULL,
   description TEXT NOT NULL,
   action_taken TEXT NOT NULL,
-  occurred_at TIMESTAMP NOT NULL DEFAULT NOW()
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+CREATE INDEX IF NOT EXISTS idx_questions_teacher ON questions(teacher_id);
+CREATE INDEX IF NOT EXISTS idx_exams_teacher ON exams(teacher_id);
+CREATE INDEX IF NOT EXISTS idx_exam_questions_exam ON exam_questions(exam_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_exam_student ON exam_sessions(exam_id, student_id);
+CREATE INDEX IF NOT EXISTS idx_answers_session ON student_answers(session_id);
+CREATE INDEX IF NOT EXISTS idx_violations_exam ON violation_logs(exam_id);

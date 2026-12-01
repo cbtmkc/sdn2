@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
-import { getDb, runInTransaction } from './sqlite.ts';
+import { DbWrapper, getDb, runInTransaction } from './database.ts';
 import { round2 } from '../lib/security.ts';
 
 export interface QuestionOption {
@@ -22,6 +22,18 @@ export interface DbUser {
   createdAt: string;
 }
 
+function toIso(val: unknown): string {
+  if (val instanceof Date) return val.toISOString();
+  if (val === null || val === undefined) return new Date().toISOString();
+  return String(val);
+}
+
+function toNullableIso(val: unknown): string | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date) return val.toISOString();
+  return String(val);
+}
+
 function mapUser(row: any): DbUser {
   return {
     id: Number(row.id),
@@ -38,7 +50,7 @@ function mapUser(row: any): DbUser {
     className: String(row.class_name || ''),
     passwordHash: row.password_hash ? String(row.password_hash) : null,
     accessPin: row.access_pin ? String(row.access_pin) : null,
-    createdAt: String(row.created_at),
+    createdAt: toIso(row.created_at),
   };
 }
 
@@ -98,8 +110,8 @@ function mapQuestionRow(row: any, creator?: { name: string; username: string }) 
     correctAnswer: String(row.correct_answer),
     points: round2(Number(row.points) || 10),
     difficulty: (row.difficulty || 'sedang') as 'mudah' | 'sedang' | 'sulit',
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
   };
 }
 
@@ -114,8 +126,8 @@ function mapExamRow(row: any) {
     examCode: String(row.exam_code),
     description: String(row.description || ''),
     durationMinutes: Number(row.duration_minutes) || 60,
-    startTime: String(row.start_time),
-    endTime: String(row.end_time),
+    startTime: toIso(row.start_time),
+    endTime: toIso(row.end_time),
     questionCount: Number(row.question_count) || 10,
     kkm: Number(row.kkm) ?? 75,
     shuffleQuestions: Boolean(row.shuffle_questions),
@@ -133,27 +145,35 @@ function mapExamRow(row: any) {
         : ('suspend' as const),
     proctorPin: String(row.proctor_pin || '998877'),
     targetClasses: parseTargetClasses(row.target_classes_json),
-    createdAt: String(row.created_at),
+    createdAt: toIso(row.created_at),
   };
 }
 
-export function getUserById(id: number): DbUser | null {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+export async function getUserById(
+  id: number,
+  dbClient?: DbWrapper
+): Promise<DbUser | null> {
+  const db = dbClient ?? getDb();
+  const row = await db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   return row ? mapUser(row) : null;
 }
 
-export function getUserByUsername(username: string): DbUser | null {
-  const db = getDb();
-  const row = db
+export async function getUserByUsername(
+  username: string,
+  dbClient?: DbWrapper
+): Promise<DbUser | null> {
+  const db = dbClient ?? getDb();
+  const row = await db
     .prepare('SELECT * FROM users WHERE username = ?')
     .get(username.toLowerCase().trim());
   return row ? mapUser(row) : null;
 }
 
-export function hasSuperAdminAccount(): boolean {
-  const db = getDb();
-  const row = db
+export async function hasSuperAdminAccount(
+  dbClient?: DbWrapper
+): Promise<boolean> {
+  const db = dbClient ?? getDb();
+  const row = await db
     .prepare("SELECT id FROM users WHERE role = 'super_admin' LIMIT 1")
     .get();
   return Boolean(row);
@@ -165,12 +185,12 @@ export async function claimInitialSuperAdmin(input: {
   password: string;
 }): Promise<DbUser> {
   const db = getDb();
-  if (hasSuperAdminAccount()) {
+  if (await hasSuperAdminAccount(db)) {
     throw new Error('Akun Super Admin sudah diaktifkan sebelumnya.');
   }
 
   const cleanUsername = input.username.toLowerCase().trim();
-  const dup = db
+  const dup = await db
     .prepare('SELECT id FROM users WHERE username = ?')
     .get(cleanUsername);
   if (dup) {
@@ -181,11 +201,11 @@ export async function claimInitialSuperAdmin(input: {
   const now = new Date().toISOString();
   const uid = `local:super_admin:${cleanUsername}:${crypto.randomBytes(6).toString('hex')}`;
 
-  return runInTransaction(() => {
-    if (hasSuperAdminAccount()) {
+  return runInTransaction(async (tx) => {
+    if (await hasSuperAdminAccount(tx)) {
       throw new Error('Akun Super Admin sudah diaktifkan sebelumnya.');
     }
-    const result = db
+    const result = await tx
       .prepare(
         `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
          VALUES (?, ?, ?, NULL, 'super_admin', 'Administrator Sistem', ?, NULL, ?)`
@@ -197,7 +217,7 @@ export async function claimInitialSuperAdmin(input: {
         passwordHash,
         now
       );
-    const created = getUserById(Number(result.lastInsertRowid));
+    const created = await getUserById(Number(result.lastInsertRowid), tx);
     if (!created) {
       throw new Error('Gagal membuat akun Super Admin.');
     }
@@ -209,28 +229,31 @@ export async function syncEnvSuperAdminIfConfigured(): Promise<void> {
   const envPass = process.env.SUPER_ADMIN_PASSWORD?.trim();
   if (!envPass) return;
 
-  const envUsername = (process.env.SUPER_ADMIN_USERNAME || 'webadmin')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]/g, '') || 'webadmin';
+  const envUsername =
+    (process.env.SUPER_ADMIN_USERNAME || 'webadmin')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '') || 'webadmin';
 
   const db = getDb();
-  const existing = db
+  const existing = (await db
     .prepare("SELECT * FROM users WHERE role = 'super_admin' ORDER BY id ASC LIMIT 1")
-    .get() as any;
+    .get()) as any;
 
   const passwordHash = await bcrypt.hash(envPass, 10);
   const now = new Date().toISOString();
 
   if (existing) {
-    db.prepare(
-      'UPDATE users SET username = ?, password_hash = ? WHERE id = ?'
-    ).run(envUsername, passwordHash, existing.id);
+    await db
+      .prepare('UPDATE users SET username = ?, password_hash = ? WHERE id = ?')
+      .run(envUsername, passwordHash, existing.id);
   } else {
-    db.prepare(
-      `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
-       VALUES (?, ?, 'Super Admin MKC CBT', NULL, 'super_admin', 'Administrator Sistem', ?, NULL, ?)`
-    ).run(`local:super_admin:${envUsername}`, envUsername, passwordHash, now);
+    await db
+      .prepare(
+        `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
+         VALUES (?, ?, 'Super Admin MKC CBT', NULL, 'super_admin', 'Administrator Sistem', ?, NULL, ?)`
+      )
+      .run(`local:super_admin:${envUsername}`, envUsername, passwordHash, now);
   }
 }
 
@@ -244,7 +267,7 @@ export async function updateSuperAdminCredentials(
   }
 ): Promise<{ user: DbUser; passwordChanged: boolean }> {
   const db = getDb();
-  const admin = getUserById(adminId);
+  const admin = await getUserById(adminId, db);
   if (!admin || admin.role !== 'super_admin') {
     throw new Error('Akun Super Admin tidak ditemukan.');
   }
@@ -263,7 +286,7 @@ export async function updateSuperAdminCredentials(
 
   const cleanUsername = input.username.toLowerCase().trim();
   if (cleanUsername !== admin.username.toLowerCase()) {
-    const conflict = db
+    const conflict = await db
       .prepare('SELECT id FROM users WHERE username = ? AND id != ?')
       .get(cleanUsername, admin.id);
     if (conflict) {
@@ -286,25 +309,25 @@ export async function updateSuperAdminCredentials(
     passwordChanged = true;
   }
 
-  db.prepare(
-    'UPDATE users SET username = ?, name = ?, password_hash = ? WHERE id = ?'
-  ).run(cleanUsername, cleanName, nextHash, admin.id);
+  await db
+    .prepare('UPDATE users SET username = ?, name = ?, password_hash = ? WHERE id = ?')
+    .run(cleanUsername, cleanName, nextHash, admin.id);
 
-  const updated = getUserById(admin.id);
+  const updated = await getUserById(admin.id, db);
   if (!updated) {
     throw new Error('Gagal memperbarui data Super Admin.');
   }
   return { user: updated, passwordChanged };
 }
 
-export function listStudents() {
+export async function listStudents() {
   const db = getDb();
-  const rows = db
+  const rows = (await db
     .prepare(
       `SELECT id, username, name, email, class_name, access_pin, created_at
        FROM users WHERE role = 'siswa' ORDER BY id DESC`
     )
-    .all() as any[];
+    .all()) as any[];
 
   return rows.map((r) => ({
     id: Number(r.id),
@@ -313,15 +336,15 @@ export function listStudents() {
     email: r.email ? String(r.email) : null,
     className: String(r.class_name || 'Umum'),
     accessPin: r.access_pin ? String(r.access_pin) : null,
-    createdAt: String(r.created_at),
+    createdAt: toIso(r.created_at),
   }));
 }
 
-export function listStudentClasses(): string[] {
+export async function listStudentClasses(): Promise<string[]> {
   const db = getDb();
-  const rows = db
+  const rows = (await db
     .prepare("SELECT DISTINCT class_name FROM users WHERE role = 'siswa'")
-    .all() as Array<{ class_name: string }>;
+    .all()) as Array<{ class_name: string }>;
   const unique = new Set<string>();
   for (const r of rows) {
     const clean = (r.class_name || '').trim();
@@ -338,7 +361,7 @@ export async function createStudentAccount(input: {
 }) {
   const db = getDb();
   const cleanUsername = input.username.toLowerCase().trim();
-  const existing = db
+  const existing = await db
     .prepare('SELECT id FROM users WHERE username = ?')
     .get(cleanUsername);
   if (existing) {
@@ -350,7 +373,7 @@ export async function createStudentAccount(input: {
   const uid = `local:siswa:${cleanUsername}:${Date.now()}`;
   const cleanClass = input.className.trim() || 'Umum';
 
-  const result = db
+  const result = await db
     .prepare(
       `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
        VALUES (?, ?, ?, NULL, 'siswa', ?, ?, ?, ?)`
@@ -381,9 +404,9 @@ export async function importStudentAccountsBatch(
   }
 
   const db = getDb();
-  const existingRows = db
+  const existingRows = (await db
     .prepare('SELECT username FROM users')
-    .all() as Array<{ username: string }>;
+    .all()) as Array<{ username: string }>;
   const existingSet = new Set(
     existingRows.map((r) => r.username.toLowerCase().trim())
   );
@@ -422,13 +445,22 @@ export async function importStudentAccountsBatch(
   );
 
   const now = new Date().toISOString();
-  const inserted = runInTransaction(() => {
-    const stmt = db.prepare(
+  const inserted = await runInTransaction(async (tx) => {
+    const stmt = tx.prepare(
       `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
        VALUES (?, ?, ?, NULL, 'siswa', ?, ?, ?, ?)`
     );
-    return hashedRecords.map((rec) => {
-      const info = stmt.run(
+    const out: Array<{
+      id: number;
+      username: string;
+      name: string;
+      email: null;
+      className: string;
+      accessPin: string;
+      createdAt: string;
+    }> = [];
+    for (const rec of hashedRecords) {
+      const info = await stmt.run(
         rec.uid,
         rec.username,
         rec.name,
@@ -437,7 +469,7 @@ export async function importStudentAccountsBatch(
         rec.accessPin,
         now
       );
-      return {
+      out.push({
         id: Number(info.lastInsertRowid),
         username: rec.username,
         name: rec.name,
@@ -445,8 +477,9 @@ export async function importStudentAccountsBatch(
         className: rec.className,
         accessPin: rec.accessPin,
         createdAt: now,
-      };
-    });
+      });
+    }
+    return out;
   });
 
   return {
@@ -456,14 +489,16 @@ export async function importStudentAccountsBatch(
   };
 }
 
-export function deleteStudentAccount(studentId: number) {
+export async function deleteStudentAccount(studentId: number) {
   const db = getDb();
-  db.prepare("DELETE FROM users WHERE id = ? AND role = 'siswa'").run(studentId);
+  await db
+    .prepare("DELETE FROM users WHERE id = ? AND role = 'siswa'")
+    .run(studentId);
 }
 
-export function listTeachers() {
+export async function listTeachers() {
   const db = getDb();
-  const rows = db
+  const rows = (await db
     .prepare(
       `SELECT u.id, u.username, u.name, u.email, u.class_name, u.created_at,
               (SELECT COUNT(*) FROM questions q WHERE q.teacher_id = u.id) AS question_count,
@@ -472,7 +507,7 @@ export function listTeachers() {
        WHERE u.role = 'guru'
        ORDER BY u.id DESC`
     )
-    .all() as any[];
+    .all()) as any[];
 
   return rows.map((r) => ({
     id: Number(r.id),
@@ -482,7 +517,7 @@ export function listTeachers() {
     className: String(r.class_name || 'Guru Mata Pelajaran'),
     questionCount: Number(r.question_count) || 0,
     examCount: Number(r.exam_count) || 0,
-    createdAt: String(r.created_at),
+    createdAt: toIso(r.created_at),
   }));
 }
 
@@ -495,7 +530,7 @@ export async function createTeacherAccount(input: {
 }) {
   const db = getDb();
   const cleanUsername = input.username.toLowerCase().trim();
-  const existing = db
+  const existing = await db
     .prepare('SELECT id FROM users WHERE username = ?')
     .get(cleanUsername);
   if (existing) {
@@ -508,7 +543,7 @@ export async function createTeacherAccount(input: {
   const cleanClass = input.className.trim() || 'Guru Mata Pelajaran';
   const cleanEmail = input.email?.trim() || null;
 
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO users (uid, username, name, email, role, class_name, password_hash, access_pin, created_at)
        VALUES (?, ?, ?, ?, 'guru', ?, ?, NULL, ?)`
@@ -527,9 +562,9 @@ export async function createTeacherAccount(input: {
   };
 }
 
-export function deleteTeacherAccount(teacherId: number) {
+export async function deleteTeacherAccount(teacherId: number) {
   const db = getDb();
-  const info = db
+  const info = await db
     .prepare("DELETE FROM users WHERE id = ? AND role = 'guru'")
     .run(teacherId);
   if (info.changes === 0) {
@@ -537,7 +572,7 @@ export function deleteTeacherAccount(teacherId: number) {
   }
 }
 
-export function listTeacherQuestions(teacherId: number, isSuperAdmin = false) {
+export async function listTeacherQuestions(teacherId: number, isSuperAdmin = false) {
   const db = getDb();
   const sql = isSuperAdmin
     ? `SELECT q.*, u.name AS teacher_name, u.username AS teacher_username
@@ -551,13 +586,13 @@ export function listTeacherQuestions(teacherId: number, isSuperAdmin = false) {
        ORDER BY q.id DESC`;
 
   const rows = (isSuperAdmin
-    ? db.prepare(sql).all()
-    : db.prepare(sql).all(teacherId)) as any[];
+    ? await db.prepare(sql).all()
+    : await db.prepare(sql).all(teacherId)) as any[];
 
   return rows.map((row) => mapQuestionRow(row));
 }
 
-export function createQuestion(
+export async function createQuestion(
   teacherId: number,
   input: {
     subject: string;
@@ -575,7 +610,7 @@ export function createQuestion(
   const optionsJson =
     input.type === 'pg' && input.options ? JSON.stringify(input.options) : null;
 
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO questions (teacher_id, subject, type, prompt, image_data, options_json, correct_answer, points, difficulty, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -594,7 +629,7 @@ export function createQuestion(
       now
     );
 
-  const row = db
+  const row = await db
     .prepare(
       `SELECT q.*, u.name AS teacher_name, u.username AS teacher_username
        FROM questions q LEFT JOIN users u ON u.id = q.teacher_id WHERE q.id = ?`
@@ -604,7 +639,7 @@ export function createQuestion(
   return mapQuestionRow(row);
 }
 
-export function createQuestionsBatch(
+export async function createQuestionsBatch(
   teacherId: number,
   items: Array<{
     subject: string;
@@ -618,22 +653,22 @@ export function createQuestionsBatch(
   }>
 ) {
   if (items.length === 0) return [];
-  const db = getDb();
   const now = new Date().toISOString();
-  const teacher = getUserById(teacherId);
+  const teacher = await getUserById(teacherId);
 
-  return runInTransaction(() => {
-    const stmt = db.prepare(
+  return runInTransaction(async (tx) => {
+    const stmt = tx.prepare(
       `INSERT INTO questions (teacher_id, subject, type, prompt, image_data, options_json, correct_answer, points, difficulty, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    return items.map((input) => {
+    const created: Array<ReturnType<typeof mapQuestionRow>> = [];
+    for (const input of items) {
       const optionsJson =
         input.type === 'pg' && input.options
           ? JSON.stringify(input.options)
           : null;
       const pts = round2(input.points);
-      const info = stmt.run(
+      const info = await stmt.run(
         teacherId,
         input.subject,
         input.type,
@@ -646,7 +681,7 @@ export function createQuestionsBatch(
         now,
         now
       );
-      return {
+      created.push({
         id: Number(info.lastInsertRowid),
         teacherId,
         teacherName: teacher?.name || 'Guru',
@@ -661,12 +696,13 @@ export function createQuestionsBatch(
         difficulty: input.difficulty as 'mudah' | 'sedang' | 'sulit',
         createdAt: now,
         updatedAt: now,
-      };
-    });
+      });
+    }
+    return created;
   });
 }
 
-export function updateQuestion(
+export async function updateQuestion(
   teacherId: number,
   questionId: number,
   input: {
@@ -696,7 +732,7 @@ export function updateQuestion(
            correct_answer = ?, points = ?, difficulty = ?, updated_at = ?
        WHERE id = ? AND teacher_id = ?`;
 
-  const params = [
+  const params: unknown[] = [
     input.subject,
     input.type,
     input.prompt,
@@ -710,12 +746,12 @@ export function updateQuestion(
   ];
   if (!isSuperAdmin) params.push(teacherId);
 
-  const info = db.prepare(sql).run(...params);
+  const info = await db.prepare(sql).run(...params);
   if (info.changes === 0) {
     throw new Error('Soal tidak ditemukan atau Anda tidak memiliki akses.');
   }
 
-  const row = db
+  const row = await db
     .prepare(
       `SELECT q.*, u.name AS teacher_name, u.username AS teacher_username
        FROM questions q LEFT JOIN users u ON u.id = q.teacher_id WHERE q.id = ?`
@@ -724,23 +760,22 @@ export function updateQuestion(
   return mapQuestionRow(row);
 }
 
-export function deleteQuestion(
+export async function deleteQuestion(
   teacherId: number,
   questionId: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
   if (isSuperAdmin) {
-    db.prepare('DELETE FROM questions WHERE id = ?').run(questionId);
+    await db.prepare('DELETE FROM questions WHERE id = ?').run(questionId);
   } else {
-    db.prepare('DELETE FROM questions WHERE id = ? AND teacher_id = ?').run(
-      questionId,
-      teacherId
-    );
+    await db
+      .prepare('DELETE FROM questions WHERE id = ? AND teacher_id = ?')
+      .run(questionId, teacherId);
   }
 }
 
-export function listTeacherExams(teacherId: number, isSuperAdmin = false) {
+export async function listTeacherExams(teacherId: number, isSuperAdmin = false) {
   const db = getDb();
   const sql = isSuperAdmin
     ? `SELECT e.*, u.name AS teacher_name, u.username AS teacher_username
@@ -752,25 +787,50 @@ export function listTeacherExams(teacherId: number, isSuperAdmin = false) {
        ORDER BY e.id DESC`;
 
   const examRows = (isSuperAdmin
-    ? db.prepare(sql).all()
-    : db.prepare(sql).all(teacherId)) as any[];
+    ? await db.prepare(sql).all()
+    : await db.prepare(sql).all(teacherId)) as any[];
 
   if (examRows.length === 0) return [];
 
-  const linkStmt = db.prepare(
-    'SELECT question_id FROM exam_questions WHERE exam_id = ? ORDER BY order_index ASC'
-  );
-  const sessStmt = db.prepare(
-    'SELECT status FROM exam_sessions WHERE exam_id = ?'
-  );
+  const examIds = examRows.map((r) => Number(r.id));
+  const placeholders = examIds.map(() => '?').join(',');
+
+  const [allLinks, allSessions] = await Promise.all([
+    db
+      .prepare(
+        `SELECT exam_id, question_id FROM exam_questions WHERE exam_id IN (${placeholders}) ORDER BY order_index ASC`
+      )
+      .all(...examIds) as Promise<Array<{ exam_id: number; question_id: number }>>,
+    db
+      .prepare(
+        `SELECT exam_id, status FROM exam_sessions WHERE exam_id IN (${placeholders})`
+      )
+      .all(...examIds) as Promise<Array<{ exam_id: number; status: string }>>,
+  ]);
+
+  const linksByExam = new Map<number, number[]>();
+  for (const l of allLinks) {
+    const eId = Number(l.exam_id);
+    const arr = linksByExam.get(eId) || [];
+    arr.push(Number(l.question_id));
+    linksByExam.set(eId, arr);
+  }
+
+  const sessionsByExam = new Map<number, Array<{ status: string }>>();
+  for (const s of allSessions) {
+    const eId = Number(s.exam_id);
+    const arr = sessionsByExam.get(eId) || [];
+    arr.push({ status: String(s.status) });
+    sessionsByExam.set(eId, arr);
+  }
 
   return examRows.map((row) => {
     const mapped = mapExamRow(row);
-    const links = linkStmt.all(mapped.id) as Array<{ question_id: number }>;
-    const sess = sessStmt.all(mapped.id) as Array<{ status: string }>;
+    const questionIds = linksByExam.get(mapped.id) || [];
+    const sess = sessionsByExam.get(mapped.id) || [];
     return {
       ...mapped,
-      questionIds: links.map((l) => Number(l.question_id)),
+      questionIds,
       sessionStats: {
         total: sess.length,
         inProgress: sess.filter((s) => s.status === 'in_progress').length,
@@ -783,7 +843,7 @@ export function listTeacherExams(teacherId: number, isSuperAdmin = false) {
   });
 }
 
-export function createExam(
+export async function createExam(
   teacherId: number,
   input: {
     title: string;
@@ -811,7 +871,7 @@ export function createExam(
   }
 ) {
   const db = getDb();
-  const existingCode = db
+  const existingCode = await db
     .prepare('SELECT id FROM exams WHERE exam_code = ?')
     .get(input.examCode);
   if (existingCode) {
@@ -823,8 +883,8 @@ export function createExam(
   );
   const now = new Date().toISOString();
 
-  return runInTransaction(() => {
-    const info = db
+  return runInTransaction(async (tx) => {
+    const info = await tx
       .prepare(
         `INSERT INTO exams (
           teacher_id, title, subject, exam_code, description, duration_minutes,
@@ -845,14 +905,14 @@ export function createExam(
         input.endTime.toISOString(),
         input.questionCount,
         input.kkm,
-        input.shuffleQuestions ? 1 : 0,
-        input.shuffleOptions ? 1 : 0,
-        input.allowStudentViewResult ? 1 : 0,
-        input.isPublished ? 1 : 0,
-        input.requireFullscreen ? 1 : 0,
-        input.detectTabSwitch ? 1 : 0,
-        input.detectWindowBlur ? 1 : 0,
-        input.blockCopyPaste ? 1 : 0,
+        Boolean(input.shuffleQuestions),
+        Boolean(input.shuffleOptions),
+        Boolean(input.allowStudentViewResult),
+        Boolean(input.isPublished),
+        Boolean(input.requireFullscreen),
+        Boolean(input.detectTabSwitch),
+        Boolean(input.detectWindowBlur),
+        Boolean(input.blockCopyPaste),
         input.maxViolations,
         input.violationAction,
         input.proctorPin,
@@ -862,15 +922,15 @@ export function createExam(
 
     const examId = Number(info.lastInsertRowid);
     if (input.questionIds.length > 0) {
-      const linkStmt = db.prepare(
+      const linkStmt = tx.prepare(
         'INSERT INTO exam_questions (exam_id, question_id, order_index) VALUES (?, ?, ?)'
       );
-      input.questionIds.forEach((qId, idx) => {
-        linkStmt.run(examId, qId, idx);
-      });
+      for (let idx = 0; idx < input.questionIds.length; idx += 1) {
+        await linkStmt.run(examId, input.questionIds[idx], idx);
+      }
     }
 
-    const row = db
+    const row = await tx
       .prepare(
         `SELECT e.*, u.name AS teacher_name, u.username AS teacher_username
          FROM exams e LEFT JOIN users u ON u.id = e.teacher_id WHERE e.id = ?`
@@ -884,7 +944,7 @@ export function createExam(
   });
 }
 
-export function updateExam(
+export async function updateExam(
   teacherId: number,
   examId: number,
   input: {
@@ -914,9 +974,9 @@ export function updateExam(
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const existingCode = db
+  const existingCode = (await db
     .prepare('SELECT id FROM exams WHERE exam_code = ?')
-    .get(input.examCode) as { id: number } | undefined;
+    .get(input.examCode)) as { id: number } | undefined;
   if (existingCode && Number(existingCode.id) !== examId) {
     throw new Error('Kode ujian sudah digunakan oleh ujian lain.');
   }
@@ -925,7 +985,7 @@ export function updateExam(
     new Set(input.targetClasses.map((c) => c.trim()).filter(Boolean))
   );
 
-  return runInTransaction(() => {
+  return runInTransaction(async (tx) => {
     const sql = isSuperAdmin
       ? `UPDATE exams SET
            title = ?, subject = ?, exam_code = ?, description = ?, duration_minutes = ?,
@@ -954,14 +1014,14 @@ export function updateExam(
       input.endTime.toISOString(),
       input.questionCount,
       input.kkm,
-      input.shuffleQuestions ? 1 : 0,
-      input.shuffleOptions ? 1 : 0,
-      input.allowStudentViewResult ? 1 : 0,
-      input.isPublished ? 1 : 0,
-      input.requireFullscreen ? 1 : 0,
-      input.detectTabSwitch ? 1 : 0,
-      input.detectWindowBlur ? 1 : 0,
-      input.blockCopyPaste ? 1 : 0,
+      Boolean(input.shuffleQuestions),
+      Boolean(input.shuffleOptions),
+      Boolean(input.allowStudentViewResult),
+      Boolean(input.isPublished),
+      Boolean(input.requireFullscreen),
+      Boolean(input.detectTabSwitch),
+      Boolean(input.detectWindowBlur),
+      Boolean(input.blockCopyPaste),
       input.maxViolations,
       input.violationAction,
       input.proctorPin,
@@ -970,22 +1030,22 @@ export function updateExam(
     ];
     if (!isSuperAdmin) params.push(teacherId);
 
-    const info = db.prepare(sql).run(...params);
+    const info = await tx.prepare(sql).run(...params);
     if (info.changes === 0) {
       throw new Error('Ujian tidak ditemukan atau Anda tidak memiliki akses.');
     }
 
-    db.prepare('DELETE FROM exam_questions WHERE exam_id = ?').run(examId);
+    await tx.prepare('DELETE FROM exam_questions WHERE exam_id = ?').run(examId);
     if (input.questionIds.length > 0) {
-      const linkStmt = db.prepare(
+      const linkStmt = tx.prepare(
         'INSERT INTO exam_questions (exam_id, question_id, order_index) VALUES (?, ?, ?)'
       );
-      input.questionIds.forEach((qId, idx) => {
-        linkStmt.run(examId, qId, idx);
-      });
+      for (let idx = 0; idx < input.questionIds.length; idx += 1) {
+        await linkStmt.run(examId, input.questionIds[idx], idx);
+      }
     }
 
-    const row = db
+    const row = await tx
       .prepare(
         `SELECT e.*, u.name AS teacher_name, u.username AS teacher_username
          FROM exams e LEFT JOIN users u ON u.id = e.teacher_id WHERE e.id = ?`
@@ -999,54 +1059,53 @@ export function updateExam(
   });
 }
 
-export function deleteExam(
+export async function deleteExam(
   teacherId: number,
   examId: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
   if (isSuperAdmin) {
-    db.prepare('DELETE FROM exams WHERE id = ?').run(examId);
+    await db.prepare('DELETE FROM exams WHERE id = ?').run(examId);
   } else {
-    db.prepare('DELETE FROM exams WHERE id = ? AND teacher_id = ?').run(
-      examId,
-      teacherId
-    );
+    await db
+      .prepare('DELETE FROM exams WHERE id = ? AND teacher_id = ?')
+      .run(examId, teacherId);
   }
 }
 
-export function finalizeAndGradeSession(
+export async function finalizeAndGradeSession(
   sessionId: number,
-  finalStatus: 'submitted' | 'timed_out'
+  finalStatus: 'submitted' | 'timed_out',
+  existingTx?: DbWrapper
 ) {
-  const db = getDb();
-  const session = db
-    .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(sessionId) as any;
-  if (!session) throw new Error('Sesi ujian tidak ditemukan.');
+  const runLogic = async (tx: DbWrapper) => {
+    const session = (await tx
+      .prepare('SELECT * FROM exam_sessions WHERE id = ?')
+      .get(sessionId)) as any;
+    if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
-  const questionOrder: number[] = JSON.parse(session.question_order_json || '[]');
-  const qMap = new Map<number, any>();
-  if (questionOrder.length > 0) {
-    const placeholders = questionOrder.map(() => '?').join(',');
-    const qRows = db
-      .prepare(`SELECT * FROM questions WHERE id IN (${placeholders})`)
-      .all(...questionOrder) as any[];
-    qRows.forEach((q) => qMap.set(Number(q.id), q));
-  }
+    const questionOrder: number[] = JSON.parse(session.question_order_json || '[]');
+    const qMap = new Map<number, any>();
+    if (questionOrder.length > 0) {
+      const placeholders = questionOrder.map(() => '?').join(',');
+      const qRows = (await tx
+        .prepare(`SELECT * FROM questions WHERE id IN (${placeholders})`)
+        .all(...questionOrder)) as any[];
+      qRows.forEach((q) => qMap.set(Number(q.id), q));
+    }
 
-  const answers = db
-    .prepare('SELECT * FROM student_answers WHERE session_id = ?')
-    .all(session.id) as any[];
-  const answerMap = new Map(answers.map((a) => [Number(a.question_id), a]));
+    const answers = (await tx
+      .prepare('SELECT * FROM student_answers WHERE session_id = ?')
+      .all(session.id)) as any[];
+    const answerMap = new Map(answers.map((a) => [Number(a.question_id), a]));
 
-  let totalAutoPoints = 0;
-  let totalEssayPoints = 0;
-  let maxPossibleScore = 0;
-  let hasEssay = false;
-  const now = new Date().toISOString();
+    let totalAutoPoints = 0;
+    let totalEssayPoints = 0;
+    let maxPossibleScore = 0;
+    let hasEssay = false;
+    const now = new Date().toISOString();
 
-  runInTransaction(() => {
     for (const qId of questionOrder) {
       const q = qMap.get(qId);
       if (!q) continue;
@@ -1081,14 +1140,18 @@ export function finalizeAndGradeSession(
       totalAutoPoints = round2(totalAutoPoints + pts);
 
       if (ans) {
-        db.prepare(
-          'UPDATE student_answers SET auto_points = ?, is_correct = ? WHERE id = ?'
-        ).run(pts, isCorrect ? 1 : 0, ans.id);
+        await tx
+          .prepare(
+            'UPDATE student_answers SET auto_points = ?, is_correct = ? WHERE id = ?'
+          )
+          .run(pts, Boolean(isCorrect), ans.id);
       } else {
-        db.prepare(
-          `INSERT INTO student_answers (session_id, question_id, answer_text, is_flagged, auto_points, manual_points, is_correct, updated_at)
-           VALUES (?, ?, '', 0, 0, 0, 0, ?)`
-        ).run(session.id, qId, now);
+        await tx
+          .prepare(
+            `INSERT INTO student_answers (session_id, question_id, answer_text, is_flagged, auto_points, manual_points, is_correct, updated_at)
+             VALUES (?, ?, '', ?, 0, 0, ?, ?)`
+          )
+          .run(session.id, qId, false, false, now);
       }
     }
 
@@ -1108,40 +1171,47 @@ export function finalizeAndGradeSession(
           )
         : 0;
 
-    const essayGraded = hasEssay ? (session.essay_graded ? 1 : 0) : 1;
+    const essayGraded = hasEssay ? Boolean(session.essay_graded) : true;
 
-    db.prepare(
-      `UPDATE exam_sessions
-       SET status = ?, submitted_at = COALESCE(submitted_at, ?), last_saved_at = ?,
-           auto_score = ?, essay_score = ?, max_possible_score = ?, final_score = ?, essay_graded = ?
-       WHERE id = ?`
-    ).run(
-      finalStatus,
-      now,
-      now,
-      autoScorePct,
-      essayScorePct,
-      maxPossibleScore,
-      finalScorePct,
-      essayGraded,
-      session.id
-    );
-  });
+    await tx
+      .prepare(
+        `UPDATE exam_sessions
+         SET status = ?, submitted_at = COALESCE(submitted_at, ?), last_saved_at = ?,
+             auto_score = ?, essay_score = ?, max_possible_score = ?, final_score = ?, essay_graded = ?
+         WHERE id = ?`
+      )
+      .run(
+        finalStatus,
+        now,
+        now,
+        autoScorePct,
+        essayScorePct,
+        maxPossibleScore,
+        finalScorePct,
+        essayGraded,
+        session.id
+      );
 
-  return db
-    .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(session.id) as any;
+    return (await tx
+      .prepare('SELECT * FROM exam_sessions WHERE id = ?')
+      .get(session.id)) as any;
+  };
+
+  if (existingTx) {
+    return runLogic(existingTx);
+  }
+  return runInTransaction(runLogic);
 }
 
-export function lookupExamByCodeForStudent(
+export async function lookupExamByCodeForStudent(
   examCode: string,
   studentId: number,
   actorRole: 'super_admin' | 'guru' | 'siswa' = 'siswa'
 ) {
   const db = getDb();
-  const examRow = db
+  const examRow = (await db
     .prepare('SELECT * FROM exams WHERE exam_code = ?')
-    .get(examCode) as any;
+    .get(examCode)) as any;
 
   if (!examRow || !examRow.is_published) {
     throw new Error(
@@ -1151,9 +1221,9 @@ export function lookupExamByCodeForStudent(
 
   const exam = mapExamRow(examRow);
   if (exam.targetClasses.length > 0 && actorRole === 'siswa') {
-    const stu = db
+    const stu = (await db
       .prepare('SELECT class_name FROM users WHERE id = ?')
-      .get(studentId) as { class_name?: string } | undefined;
+      .get(studentId)) as { class_name?: string } | undefined;
     if (!isStudentClassEligible(stu?.class_name, exam.targetClasses)) {
       throw new Error(
         `Ujian ini khusus untuk kelas: ${exam.targetClasses.join(', ')}. Kelas Anda (${
@@ -1163,16 +1233,16 @@ export function lookupExamByCodeForStudent(
     }
   }
 
-  const linkedCountRow = db
+  const linkedCountRow = (await db
     .prepare('SELECT COUNT(*) AS cnt FROM exam_questions WHERE exam_id = ?')
-    .get(exam.id) as { cnt: number };
+    .get(exam.id)) as { cnt: number | string };
   const linkedCount = Number(linkedCountRow?.cnt) || 0;
 
-  let existingSession = db
+  let existingSession = (await db
     .prepare(
       'SELECT * FROM exam_sessions WHERE exam_id = ? AND student_id = ? ORDER BY id DESC LIMIT 1'
     )
-    .get(exam.id, studentId) as any;
+    .get(exam.id, studentId)) as any;
 
   const now = new Date();
   if (
@@ -1180,7 +1250,10 @@ export function lookupExamByCodeForStudent(
     existingSession.status === 'in_progress' &&
     now >= new Date(existingSession.server_end_time)
   ) {
-    existingSession = finalizeAndGradeSession(existingSession.id, 'timed_out');
+    existingSession = await finalizeAndGradeSession(
+      Number(existingSession.id),
+      'timed_out'
+    );
   }
 
   let availability: 'before_schedule' | 'after_schedule' | 'open' = 'open';
@@ -1217,11 +1290,9 @@ export function lookupExamByCodeForStudent(
       ? {
           id: Number(existingSession.id),
           status: existingSession.status,
-          startedAt: String(existingSession.started_at),
-          serverEndTime: String(existingSession.server_end_time),
-          submittedAt: existingSession.submitted_at
-            ? String(existingSession.submitted_at)
-            : null,
+          startedAt: toIso(existingSession.started_at),
+          serverEndTime: toIso(existingSession.server_end_time),
+          submittedAt: toNullableIso(existingSession.submitted_at),
           violationCount: Number(existingSession.violation_count) || 0,
           finalScore: exam.allowStudentViewResult
             ? round2(Number(existingSession.final_score) || 0)
@@ -1232,22 +1303,24 @@ export function lookupExamByCodeForStudent(
   };
 }
 
-export function startOrResumeStudentSession(
+export async function startOrResumeStudentSession(
   examId: number,
   studentId: number,
   actorRole: 'super_admin' | 'guru' | 'siswa' = 'siswa'
 ) {
   const db = getDb();
-  const examRow = db.prepare('SELECT * FROM exams WHERE id = ?').get(examId) as any;
+  const examRow = (await db
+    .prepare('SELECT * FROM exams WHERE id = ?')
+    .get(examId)) as any;
   if (!examRow || !examRow.is_published) {
     throw new Error('Ujian tidak tersedia.');
   }
   const exam = mapExamRow(examRow);
 
   if (exam.targetClasses.length > 0 && actorRole === 'siswa') {
-    const stu = db
+    const stu = (await db
       .prepare('SELECT class_name FROM users WHERE id = ?')
-      .get(studentId) as { class_name?: string } | undefined;
+      .get(studentId)) as { class_name?: string } | undefined;
     if (!isStudentClassEligible(stu?.class_name, exam.targetClasses)) {
       throw new Error(
         `Ujian ini khusus untuk kelas: ${exam.targetClasses.join(', ')}. Kelas Anda (${
@@ -1262,28 +1335,28 @@ export function startOrResumeStudentSession(
     throw new Error('Ujian belum dapat dibuka sebelum jadwal dimulai.');
   }
 
-  let session = db
+  let session = (await db
     .prepare(
       'SELECT * FROM exam_sessions WHERE exam_id = ? AND student_id = ? ORDER BY id DESC LIMIT 1'
     )
-    .get(exam.id, studentId) as any;
+    .get(exam.id, studentId)) as any;
 
   if (!session) {
     if (now > new Date(exam.endTime)) {
       throw new Error('Jadwal ujian telah berakhir.');
     }
 
-    const links = db
+    const links = (await db
       .prepare(
         'SELECT question_id FROM exam_questions WHERE exam_id = ? ORDER BY order_index ASC'
       )
-      .all(exam.id) as Array<{ question_id: number }>;
+      .all(exam.id)) as Array<{ question_id: number }>;
 
     let candidateIds = links.map((l) => Number(l.question_id));
     if (candidateIds.length === 0) {
-      const fallbackQs = db
+      const fallbackQs = (await db
         .prepare('SELECT id FROM questions WHERE teacher_id = ?')
-        .all(exam.teacherId) as Array<{ id: number }>;
+        .all(exam.teacherId)) as Array<{ id: number }>;
       candidateIds = fallbackQs.map((q) => Number(q.id));
     }
 
@@ -1297,9 +1370,9 @@ export function startOrResumeStudentSession(
     const selectedIds = candidateIds.slice(0, Math.max(1, exam.questionCount));
 
     const placeholders = selectedIds.map(() => '?').join(',');
-    const selectedQs = db
+    const selectedQs = (await db
       .prepare(`SELECT id, points FROM questions WHERE id IN (${placeholders})`)
-      .all(...selectedIds) as Array<{ id: number; points: number }>;
+      .all(...selectedIds)) as Array<{ id: number; points: number }>;
 
     const maxPossibleScore = round2(
       selectedQs.reduce((sum, q) => sum + (Number(q.points) || 0), 0)
@@ -1311,7 +1384,7 @@ export function startOrResumeStudentSession(
     const serverEndTime = durationEnd < examEnd ? durationEnd : examEnd;
     const nowIso = now.toISOString();
 
-    const info = db
+    const info = await db
       .prepare(
         `INSERT INTO exam_sessions (
           exam_id, student_id, status, question_order_json, started_at,
@@ -1328,23 +1401,23 @@ export function startOrResumeStudentSession(
         maxPossibleScore
       );
 
-    session = db
+    session = await db
       .prepare('SELECT * FROM exam_sessions WHERE id = ?')
       .get(Number(info.lastInsertRowid));
   } else if (
     session.status === 'in_progress' &&
     now >= new Date(session.server_end_time)
   ) {
-    session = finalizeAndGradeSession(Number(session.id), 'timed_out');
+    session = await finalizeAndGradeSession(Number(session.id), 'timed_out');
   }
 
   const questionOrder: number[] = JSON.parse(session.question_order_json || '[]');
   const qMap = new Map<number, any>();
   if (questionOrder.length > 0) {
     const placeholders = questionOrder.map(() => '?').join(',');
-    const qRows = db
+    const qRows = (await db
       .prepare(`SELECT * FROM questions WHERE id IN (${placeholders})`)
-      .all(...questionOrder) as any[];
+      .all(...questionOrder)) as any[];
     qRows.forEach((q) => qMap.set(Number(q.id), q));
   }
 
@@ -1367,19 +1440,19 @@ export function startOrResumeStudentSession(
       };
     });
 
-  const savedAnswers = db
+  const savedAnswers = (await db
     .prepare('SELECT * FROM student_answers WHERE session_id = ?')
-    .all(session.id) as any[];
+    .all(session.id)) as any[];
 
   return {
     session: {
       id: Number(session.id),
       examId: Number(session.exam_id),
       status: session.status,
-      startedAt: String(session.started_at),
-      serverEndTime: String(session.server_end_time),
-      submittedAt: session.submitted_at ? String(session.submitted_at) : null,
-      lastSavedAt: String(session.last_saved_at),
+      startedAt: toIso(session.started_at),
+      serverEndTime: toIso(session.server_end_time),
+      submittedAt: toNullableIso(session.submitted_at),
+      lastSavedAt: toIso(session.last_saved_at),
       violationCount: Number(session.violation_count) || 0,
       finalScore: exam.allowStudentViewResult
         ? round2(Number(session.final_score) || 0)
@@ -1405,30 +1478,30 @@ export function startOrResumeStudentSession(
       questionId: Number(a.question_id),
       answerText: String(a.answer_text || ''),
       isFlagged: Boolean(a.is_flagged),
-      updatedAt: String(a.updated_at),
+      updatedAt: toIso(a.updated_at),
     })),
     serverNow: now.toISOString(),
   };
 }
 
-function upsertAnswersBatch(
+async function upsertAnswersBatch(
   sessionId: number,
   items: Array<{ questionId: number; answerText: string; isFlagged: boolean }>,
-  nowIso: string
+  nowIso: string,
+  existingTx?: DbWrapper
 ) {
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT id, question_id FROM student_answers WHERE session_id = ?')
-    .all(sessionId) as Array<{ id: number; question_id: number }>;
-  const existingMap = new Map(
-    existing.map((a) => [Number(a.question_id), Number(a.id)])
-  );
+  const runLogic = async (tx: DbWrapper) => {
+    const existing = (await tx
+      .prepare('SELECT id, question_id FROM student_answers WHERE session_id = ?')
+      .all(sessionId)) as Array<{ id: number; question_id: number }>;
+    const existingMap = new Map(
+      existing.map((a) => [Number(a.question_id), Number(a.id)])
+    );
 
-  runInTransaction(() => {
-    const updateStmt = db.prepare(
+    const updateStmt = tx.prepare(
       'UPDATE student_answers SET answer_text = ?, is_flagged = ?, updated_at = ? WHERE id = ?'
     );
-    const insertStmt = db.prepare(
+    const insertStmt = tx.prepare(
       `INSERT INTO student_answers (session_id, question_id, answer_text, is_flagged, auto_points, manual_points, is_correct, updated_at)
        VALUES (?, ?, ?, ?, 0, 0, NULL, ?)`
     );
@@ -1438,23 +1511,40 @@ function upsertAnswersBatch(
       if (!Number.isInteger(qId) || qId <= 0) continue;
       const answerId = existingMap.get(qId);
       if (answerId) {
-        updateStmt.run(item.answerText, item.isFlagged ? 1 : 0, nowIso, answerId);
+        await updateStmt.run(
+          item.answerText,
+          Boolean(item.isFlagged),
+          nowIso,
+          answerId
+        );
       } else {
-        insertStmt.run(sessionId, qId, item.answerText, item.isFlagged ? 1 : 0, nowIso);
+        await insertStmt.run(
+          sessionId,
+          qId,
+          item.answerText,
+          Boolean(item.isFlagged),
+          nowIso
+        );
       }
     }
-  });
+  };
+
+  if (existingTx) {
+    await runLogic(existingTx);
+    return;
+  }
+  await runInTransaction(runLogic);
 }
 
-export function autosaveStudentAnswers(
+export async function autosaveStudentAnswers(
   sessionId: number,
   studentId: number,
   items: Array<{ questionId: number; answerText: string; isFlagged: boolean }>
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ? AND student_id = ?')
-    .get(sessionId, studentId) as any;
+    .get(sessionId, studentId)) as any;
   if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
   const now = new Date();
@@ -1464,14 +1554,17 @@ export function autosaveStudentAnswers(
     return {
       locked: true,
       status: session.status,
-      savedAt: String(session.last_saved_at),
+      savedAt: toIso(session.last_saved_at),
       serverNow: nowIso,
     };
   }
 
   if (now >= new Date(session.server_end_time)) {
-    upsertAnswersBatch(Number(session.id), items, nowIso);
-    const finalized = finalizeAndGradeSession(Number(session.id), 'timed_out');
+    await upsertAnswersBatch(Number(session.id), items, nowIso);
+    const finalized = await finalizeAndGradeSession(
+      Number(session.id),
+      'timed_out'
+    );
     return {
       locked: true,
       status: finalized.status,
@@ -1484,16 +1577,15 @@ export function autosaveStudentAnswers(
     return {
       locked: true,
       status: 'suspended',
-      savedAt: String(session.last_saved_at),
+      savedAt: toIso(session.last_saved_at),
       serverNow: nowIso,
     };
   }
 
-  upsertAnswersBatch(Number(session.id), items, nowIso);
-  db.prepare('UPDATE exam_sessions SET last_saved_at = ? WHERE id = ?').run(
-    nowIso,
-    session.id
-  );
+  await upsertAnswersBatch(Number(session.id), items, nowIso);
+  await db
+    .prepare('UPDATE exam_sessions SET last_saved_at = ? WHERE id = ?')
+    .run(nowIso, session.id);
 
   return {
     locked: false,
@@ -1503,20 +1595,20 @@ export function autosaveStudentAnswers(
   };
 }
 
-export function recordStudentViolation(
+export async function recordStudentViolation(
   sessionId: number,
   studentId: number,
   input: { violationType: string; description: string }
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ? AND student_id = ?')
-    .get(sessionId, studentId) as any;
+    .get(sessionId, studentId)) as any;
   if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
-  const exam = db
+  const exam = (await db
     .prepare('SELECT * FROM exams WHERE id = ?')
-    .get(session.exam_id) as any;
+    .get(session.exam_id)) as any;
   if (!exam) throw new Error('Data ujian tidak ditemukan.');
 
   if (session.status === 'submitted' || session.status === 'timed_out') {
@@ -1543,29 +1635,30 @@ export function recordStudentViolation(
   }
 
   const nowIso = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    session.id,
-    exam.id,
-    studentId,
-    input.violationType,
-    input.description,
-    actionTaken,
-    nowIso
-  );
+  await db
+    .prepare(
+      `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      session.id,
+      exam.id,
+      studentId,
+      input.violationType,
+      input.description,
+      actionTaken,
+      nowIso
+    );
 
   if (actionTaken === 'auto_submitted') {
-    db.prepare('UPDATE exam_sessions SET violation_count = ? WHERE id = ?').run(
-      nextCount,
-      session.id
-    );
-    finalizeAndGradeSession(Number(session.id), 'submitted');
+    await db
+      .prepare('UPDATE exam_sessions SET violation_count = ? WHERE id = ?')
+      .run(nextCount, session.id);
+    await finalizeAndGradeSession(Number(session.id), 'submitted');
   } else {
-    db.prepare(
-      'UPDATE exam_sessions SET violation_count = ?, status = ? WHERE id = ?'
-    ).run(nextCount, nextStatus, session.id);
+    await db
+      .prepare('UPDATE exam_sessions SET violation_count = ?, status = ? WHERE id = ?')
+      .run(nextCount, nextStatus, session.id);
   }
 
   return {
@@ -1576,20 +1669,20 @@ export function recordStudentViolation(
   };
 }
 
-export function verifyProctorPinAndUnlock(
+export async function verifyProctorPinAndUnlock(
   sessionId: number,
   studentId: number,
   pin: string
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ? AND student_id = ?')
-    .get(sessionId, studentId) as any;
+    .get(sessionId, studentId)) as any;
   if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
-  const exam = db
+  const exam = (await db
     .prepare('SELECT * FROM exams WHERE id = ?')
-    .get(session.exam_id) as any;
+    .get(session.exam_id)) as any;
   if (!exam) throw new Error('Data ujian tidak ditemukan.');
 
   const expectedPin = String(exam.proctor_pin || '').trim();
@@ -1608,7 +1701,10 @@ export function verifyProctorPinAndUnlock(
 
   const now = new Date();
   if (now >= new Date(session.server_end_time)) {
-    const finalized = finalizeAndGradeSession(Number(session.id), 'timed_out');
+    const finalized = await finalizeAndGradeSession(
+      Number(session.id),
+      'timed_out'
+    );
     return {
       unlocked: false,
       status: finalized.status,
@@ -1618,13 +1714,15 @@ export function verifyProctorPinAndUnlock(
   }
 
   const nowIso = now.toISOString();
-  db.prepare("UPDATE exam_sessions SET status = 'in_progress' WHERE id = ?").run(
-    session.id
-  );
-  db.prepare(
-    `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
-     VALUES (?, ?, ?, 'proctor_unlock', 'Penangguhan ujian dibuka oleh verifikasi PIN Guru Pengawas.', 'unlocked_by_teacher', ?)`
-  ).run(session.id, exam.id, studentId, nowIso);
+  await db
+    .prepare("UPDATE exam_sessions SET status = 'in_progress' WHERE id = ?")
+    .run(session.id);
+  await db
+    .prepare(
+      `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
+       VALUES (?, ?, ?, 'proctor_unlock', 'Penangguhan ujian dibuka oleh verifikasi PIN Guru Pengawas.', 'unlocked_by_teacher', ?)`
+    )
+    .run(session.id, exam.id, studentId, nowIso);
 
   return {
     unlocked: true,
@@ -1633,20 +1731,20 @@ export function verifyProctorPinAndUnlock(
   };
 }
 
-export function unlockSessionByTeacher(
+export async function unlockSessionByTeacher(
   teacherId: number,
   sessionId: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(sessionId) as any;
+    .get(sessionId)) as any;
   if (!session) throw new Error('Sesi tidak ditemukan.');
 
   const exam = (isSuperAdmin
-    ? db.prepare('SELECT * FROM exams WHERE id = ?').get(session.exam_id)
-    : db
+    ? await db.prepare('SELECT * FROM exams WHERE id = ?').get(session.exam_id)
+    : await db
         .prepare('SELECT * FROM exams WHERE id = ? AND teacher_id = ?')
         .get(session.exam_id, teacherId)) as any;
   if (!exam) throw new Error('Anda tidak memiliki akses ke ujian ini.');
@@ -1657,32 +1755,38 @@ export function unlockSessionByTeacher(
   }
 
   const nowIso = now.toISOString();
-  db.prepare("UPDATE exam_sessions SET status = 'in_progress' WHERE id = ?").run(
-    session.id
-  );
-  db.prepare(
-    `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
-     VALUES (?, ?, ?, 'proctor_unlock', 'Penangguhan dibuka langsung melalui Dashboard Guru.', 'unlocked_by_teacher', ?)`
-  ).run(session.id, exam.id, session.student_id, nowIso);
+  await db
+    .prepare("UPDATE exam_sessions SET status = 'in_progress' WHERE id = ?")
+    .run(session.id);
+  await db
+    .prepare(
+      `INSERT INTO violation_logs (session_id, exam_id, student_id, violation_type, description, action_taken, occurred_at)
+       VALUES (?, ?, ?, 'proctor_unlock', 'Penangguhan dibuka langsung melalui Dashboard Guru.', 'unlocked_by_teacher', ?)`
+    )
+    .run(session.id, exam.id, session.student_id, nowIso);
 
-  return db
+  return (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(session.id) as any;
+    .get(session.id)) as any;
 }
 
-export function submitStudentExam(
+export async function submitStudentExam(
   sessionId: number,
   studentId: number,
   finalAnswers?: Array<{ questionId: number; answerText: string; isFlagged: boolean }>
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ? AND student_id = ?')
-    .get(sessionId, studentId) as any;
+    .get(sessionId, studentId)) as any;
   if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
   if (finalAnswers && finalAnswers.length > 0 && session.status === 'in_progress') {
-    upsertAnswersBatch(Number(session.id), finalAnswers, new Date().toISOString());
+    await upsertAnswersBatch(
+      Number(session.id),
+      finalAnswers,
+      new Date().toISOString()
+    );
   }
 
   if (session.status === 'submitted' || session.status === 'timed_out') {
@@ -1692,26 +1796,26 @@ export function submitStudentExam(
   const now = new Date();
   const targetStatus =
     now >= new Date(session.server_end_time) ? 'timed_out' : 'submitted';
-  finalizeAndGradeSession(Number(session.id), targetStatus);
+  await finalizeAndGradeSession(Number(session.id), targetStatus);
   return getStudentSessionResult(Number(session.id), studentId);
 }
 
-export function getStudentSessionResult(sessionId: number, studentId: number) {
+export async function getStudentSessionResult(sessionId: number, studentId: number) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ? AND student_id = ?')
-    .get(sessionId, studentId) as any;
+    .get(sessionId, studentId)) as any;
   if (!session) throw new Error('Sesi ujian tidak ditemukan.');
 
-  const examRow = db
+  const examRow = (await db
     .prepare('SELECT * FROM exams WHERE id = ?')
-    .get(session.exam_id) as any;
+    .get(session.exam_id)) as any;
   if (!examRow) throw new Error('Data ujian tidak ditemukan.');
   const exam = mapExamRow(examRow);
 
-  const answers = db
+  const answers = (await db
     .prepare('SELECT answer_text FROM student_answers WHERE session_id = ?')
-    .all(session.id) as Array<{ answer_text: string }>;
+    .all(session.id)) as Array<{ answer_text: string }>;
 
   const questionOrder: number[] = JSON.parse(session.question_order_json || '[]');
   const answeredCount = answers.filter(
@@ -1723,8 +1827,8 @@ export function getStudentSessionResult(sessionId: number, studentId: number) {
     session: {
       id: Number(session.id),
       status: session.status,
-      startedAt: String(session.started_at),
-      submittedAt: session.submitted_at ? String(session.submitted_at) : null,
+      startedAt: toIso(session.started_at),
+      submittedAt: toNullableIso(session.submitted_at),
       violationCount: Number(session.violation_count) || 0,
       totalQuestions: questionOrder.length,
       answeredCount,
@@ -1755,9 +1859,9 @@ export function getStudentSessionResult(sessionId: number, studentId: number) {
   };
 }
 
-export function getStudentHistory(studentId: number) {
+export async function getStudentHistory(studentId: number) {
   const db = getDb();
-  const rows = db
+  const rows = (await db
     .prepare(
       `SELECT s.*, e.title AS exam_title, e.subject AS exam_subject, e.exam_code AS exam_code,
               e.allow_student_view_result AS allow_view, e.kkm AS exam_kkm
@@ -1766,7 +1870,7 @@ export function getStudentHistory(studentId: number) {
        WHERE s.student_id = ?
        ORDER BY s.id DESC`
     )
-    .all(studentId) as any[];
+    .all(studentId)) as any[];
 
   return rows.map((s) => {
     const allowView = Boolean(s.allow_view);
@@ -1777,8 +1881,8 @@ export function getStudentHistory(studentId: number) {
       subject: String(s.exam_subject || '-'),
       examCode: String(s.exam_code || '-'),
       status: s.status,
-      startedAt: String(s.started_at),
-      submittedAt: s.submitted_at ? String(s.submitted_at) : null,
+      startedAt: toIso(s.started_at),
+      submittedAt: toNullableIso(s.submitted_at),
       violationCount: Number(s.violation_count) || 0,
       allowStudentViewResult: allowView,
       finalScore: allowView ? round2(Number(s.final_score) || 0) : null,
@@ -1787,14 +1891,18 @@ export function getStudentHistory(studentId: number) {
   });
 }
 
-export function getTeacherDashboardData(teacherId: number, isSuperAdmin = false) {
+export async function getTeacherDashboardData(
+  teacherId: number,
+  isSuperAdmin = false
+) {
   const db = getDb();
-  const teacherExams = listTeacherExams(teacherId, isSuperAdmin);
-  const teacherQuestions = listTeacherQuestions(teacherId, isSuperAdmin);
-
-  const studentCountRow = db
-    .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'siswa'")
-    .get() as { cnt: number };
+  const [teacherExams, teacherQuestions, studentCountRow] = await Promise.all([
+    listTeacherExams(teacherId, isSuperAdmin),
+    listTeacherQuestions(teacherId, isSuperAdmin),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'siswa'")
+      .get() as Promise<{ cnt: number | string }>,
+  ]);
 
   const examIds = teacherExams.map((e) => e.id);
   let sessions: any[] = [];
@@ -1802,23 +1910,24 @@ export function getTeacherDashboardData(teacherId: number, isSuperAdmin = false)
 
   if (examIds.length > 0) {
     const placeholders = examIds.map(() => '?').join(',');
-    sessions = db
-      .prepare(
-        `SELECT * FROM exam_sessions WHERE exam_id IN (${placeholders}) ORDER BY id DESC`
-      )
-      .all(...examIds) as any[];
-
-    violations = db
-      .prepare(
-        `SELECT v.*, u.name AS student_name, u.username AS student_username, u.class_name AS student_class,
-                e.title AS exam_title, e.exam_code AS exam_code
-         FROM violation_logs v
-         JOIN users u ON u.id = v.student_id
-         JOIN exams e ON e.id = v.exam_id
-         WHERE v.exam_id IN (${placeholders})
-         ORDER BY v.id DESC`
-      )
-      .all(...examIds) as any[];
+    [sessions, violations] = await Promise.all([
+      db
+        .prepare(
+          `SELECT * FROM exam_sessions WHERE exam_id IN (${placeholders}) ORDER BY id DESC`
+        )
+        .all(...examIds) as Promise<any[]>,
+      db
+        .prepare(
+          `SELECT v.*, u.name AS student_name, u.username AS student_username, u.class_name AS student_class,
+                  e.title AS exam_title, e.exam_code AS exam_code
+           FROM violation_logs v
+           JOIN users u ON u.id = v.student_id
+           JOIN exams e ON e.id = v.exam_id
+           WHERE v.exam_id IN (${placeholders})
+           ORDER BY v.id DESC`
+        )
+        .all(...examIds) as Promise<any[]>,
+    ]);
   }
 
   const completedSessions = sessions.filter(
@@ -1868,7 +1977,7 @@ export function getTeacherDashboardData(teacherId: number, isSuperAdmin = false)
       violationType: String(v.violation_type),
       description: String(v.description),
       actionTaken: String(v.action_taken),
-      occurredAt: String(v.occurred_at),
+      occurredAt: toIso(v.occurred_at),
       studentName: String(v.student_name || 'Siswa'),
       studentUsername: String(v.student_username || '-'),
       studentClass: String(v.student_class || '-'),
@@ -1878,13 +1987,13 @@ export function getTeacherDashboardData(teacherId: number, isSuperAdmin = false)
   };
 }
 
-export function getTeacherResults(
+export async function getTeacherResults(
   teacherId: number,
   examIdFilter?: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const teacherExams = listTeacherExams(teacherId, isSuperAdmin);
+  const teacherExams = await listTeacherExams(teacherId, isSuperAdmin);
   const examIds = teacherExams
     .filter((e) => !examIdFilter || e.id === examIdFilter)
     .map((e) => e.id);
@@ -1894,7 +2003,7 @@ export function getTeacherResults(
   }
 
   const placeholders = examIds.map(() => '?').join(',');
-  const sessions = db
+  const sessions = (await db
     .prepare(
       `SELECT s.*, u.name AS student_name, u.username AS student_username, u.class_name AS student_class
        FROM exam_sessions s
@@ -1902,7 +2011,7 @@ export function getTeacherResults(
        WHERE s.exam_id IN (${placeholders})
        ORDER BY s.id DESC`
     )
-    .all(...examIds) as any[];
+    .all(...examIds)) as any[];
 
   const examMap = new Map(teacherExams.map((e) => [e.id, e]));
   const nowMs = Date.now();
@@ -1920,9 +2029,9 @@ export function getTeacherResults(
       examId: Number(s.exam_id),
       studentId: Number(s.student_id),
       status: s.status,
-      startedAt: String(s.started_at),
-      serverEndTime: String(s.server_end_time),
-      submittedAt: s.submitted_at ? String(s.submitted_at) : null,
+      startedAt: toIso(s.started_at),
+      serverEndTime: toIso(s.server_end_time),
+      submittedAt: toNullableIso(s.submitted_at),
       violationCount: Number(s.violation_count) || 0,
       autoScore: round2(Number(s.auto_score) || 0),
       essayScore: round2(Number(s.essay_score) || 0),
@@ -1947,46 +2056,47 @@ export function getTeacherResults(
   };
 }
 
-export function getTeacherSessionDetail(
+export async function getTeacherSessionDetail(
   teacherId: number,
   sessionId: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(sessionId) as any;
+    .get(sessionId)) as any;
   if (!session) throw new Error('Sesi tidak ditemukan.');
 
   const examRow = (isSuperAdmin
-    ? db.prepare('SELECT * FROM exams WHERE id = ?').get(session.exam_id)
-    : db
+    ? await db.prepare('SELECT * FROM exams WHERE id = ?').get(session.exam_id)
+    : await db
         .prepare('SELECT * FROM exams WHERE id = ? AND teacher_id = ?')
         .get(session.exam_id, teacherId)) as any;
   if (!examRow) throw new Error('Anda tidak memiliki akses ke sesi ini.');
 
-  const student = db
+  const student = (await db
     .prepare('SELECT id, name, username, class_name FROM users WHERE id = ?')
-    .get(session.student_id) as any;
+    .get(session.student_id)) as any;
 
   const qOrder: number[] = JSON.parse(session.question_order_json || '[]');
   const qMap = new Map<number, any>();
   if (qOrder.length > 0) {
     const placeholders = qOrder.map(() => '?').join(',');
-    const qRows = db
+    const qRows = (await db
       .prepare(`SELECT * FROM questions WHERE id IN (${placeholders})`)
-      .all(...qOrder) as any[];
+      .all(...qOrder)) as any[];
     qRows.forEach((q) => qMap.set(Number(q.id), q));
   }
 
-  const ansRows = db
-    .prepare('SELECT * FROM student_answers WHERE session_id = ?')
-    .all(session.id) as any[];
+  const [ansRows, logs] = await Promise.all([
+    db
+      .prepare('SELECT * FROM student_answers WHERE session_id = ?')
+      .all(session.id) as Promise<any[]>,
+    db
+      .prepare('SELECT * FROM violation_logs WHERE session_id = ? ORDER BY id DESC')
+      .all(session.id) as Promise<any[]>,
+  ]);
   const ansMap = new Map(ansRows.map((a) => [Number(a.question_id), a]));
-
-  const logs = db
-    .prepare('SELECT * FROM violation_logs WHERE session_id = ? ORDER BY id DESC')
-    .all(session.id) as any[];
 
   const items = qOrder
     .map((qId) => qMap.get(qId))
@@ -2005,7 +2115,10 @@ export function getTeacherSessionDetail(
         isFlagged: a ? Boolean(a.is_flagged) : false,
         autoPoints: a ? round2(Number(a.auto_points) || 0) : 0,
         manualPoints: a ? round2(Number(a.manual_points) || 0) : 0,
-        isCorrect: a?.is_correct === null || a?.is_correct === undefined ? null : Boolean(a.is_correct),
+        isCorrect:
+          a?.is_correct === null || a?.is_correct === undefined
+            ? null
+            : Boolean(a.is_correct),
       };
     });
 
@@ -2015,9 +2128,9 @@ export function getTeacherSessionDetail(
       examId: Number(session.exam_id),
       studentId: Number(session.student_id),
       status: session.status,
-      startedAt: String(session.started_at),
-      serverEndTime: String(session.server_end_time),
-      submittedAt: session.submitted_at ? String(session.submitted_at) : null,
+      startedAt: toIso(session.started_at),
+      serverEndTime: toIso(session.server_end_time),
+      submittedAt: toNullableIso(session.submitted_at),
       violationCount: Number(session.violation_count) || 0,
       autoScore: round2(Number(session.auto_score) || 0),
       essayScore: round2(Number(session.essay_score) || 0),
@@ -2044,12 +2157,12 @@ export function getTeacherSessionDetail(
       violationType: String(v.violation_type),
       description: String(v.description),
       actionTaken: String(v.action_taken),
-      occurredAt: String(v.occurred_at),
+      occurredAt: toIso(v.occurred_at),
     })),
   };
 }
 
-export function gradeSessionEssays(
+export async function gradeSessionEssays(
   teacherId: number,
   sessionId: number,
   grades: Array<{ questionId: number; manualPoints: number }>,
@@ -2057,14 +2170,14 @@ export function gradeSessionEssays(
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT * FROM exam_sessions WHERE id = ?')
-    .get(sessionId) as any;
+    .get(sessionId)) as any;
   if (!session) throw new Error('Sesi tidak ditemukan.');
 
   const exam = (isSuperAdmin
-    ? db.prepare('SELECT id FROM exams WHERE id = ?').get(session.exam_id)
-    : db
+    ? await db.prepare('SELECT id FROM exams WHERE id = ?').get(session.exam_id)
+    : await db
         .prepare('SELECT id FROM exams WHERE id = ? AND teacher_id = ?')
         .get(session.exam_id, teacherId)) as any;
   if (!exam) throw new Error('Anda tidak memiliki akses.');
@@ -2073,15 +2186,15 @@ export function gradeSessionEssays(
   const qMap = new Map<number, any>();
   if (qOrder.length > 0) {
     const placeholders = qOrder.map(() => '?').join(',');
-    const qRows = db
+    const qRows = (await db
       .prepare(`SELECT id, points FROM questions WHERE id IN (${placeholders})`)
-      .all(...qOrder) as any[];
+      .all(...qOrder)) as any[];
     qRows.forEach((q) => qMap.set(Number(q.id), q));
   }
 
   const nowIso = new Date().toISOString();
 
-  return runInTransaction(() => {
+  return runInTransaction(async (tx) => {
     for (const item of grades) {
       const q = qMap.get(Number(item.questionId));
       if (!q) continue;
@@ -2091,27 +2204,38 @@ export function gradeSessionEssays(
         ? round2(Math.max(0, Math.min(maxPts, rawManual)))
         : 0;
 
-      const existing = db
+      const existing = (await tx
         .prepare(
           'SELECT id FROM student_answers WHERE session_id = ? AND question_id = ?'
         )
-        .get(session.id, item.questionId) as { id: number } | undefined;
+        .get(session.id, item.questionId)) as { id: number } | undefined;
 
       if (existing) {
-        db.prepare(
-          'UPDATE student_answers SET manual_points = ?, is_correct = ?, updated_at = ? WHERE id = ?'
-        ).run(boundedPoints, boundedPoints > 0 ? 1 : 0, nowIso, existing.id);
+        await tx
+          .prepare(
+            'UPDATE student_answers SET manual_points = ?, is_correct = ?, updated_at = ? WHERE id = ?'
+          )
+          .run(boundedPoints, boundedPoints > 0, nowIso, existing.id);
       } else {
-        db.prepare(
-          `INSERT INTO student_answers (session_id, question_id, answer_text, is_flagged, auto_points, manual_points, is_correct, updated_at)
-           VALUES (?, ?, '', 0, 0, ?, ?, ?)`
-        ).run(session.id, item.questionId, boundedPoints, boundedPoints > 0 ? 1 : 0, nowIso);
+        await tx
+          .prepare(
+            `INSERT INTO student_answers (session_id, question_id, answer_text, is_flagged, auto_points, manual_points, is_correct, updated_at)
+             VALUES (?, ?, '', ?, 0, ?, ?, ?)`
+          )
+          .run(
+            session.id,
+            item.questionId,
+            false,
+            boundedPoints,
+            boundedPoints > 0,
+            nowIso
+          );
       }
     }
 
-    const allAnswers = db
+    const allAnswers = (await tx
       .prepare('SELECT auto_points, manual_points FROM student_answers WHERE session_id = ?')
-      .all(session.id) as Array<{ auto_points: number; manual_points: number }>;
+      .all(session.id)) as Array<{ auto_points: number; manual_points: number }>;
 
     const totalAutoPoints = round2(
       allAnswers.reduce((s, a) => s + (Number(a.auto_points) || 0), 0)
@@ -2137,11 +2261,13 @@ export function gradeSessionEssays(
           )
         : 0;
 
-    db.prepare(
-      `UPDATE exam_sessions
-       SET auto_score = ?, essay_score = ?, final_score = ?, essay_graded = 1, teacher_notes = ?
-       WHERE id = ?`
-    ).run(autoScorePct, essayScorePct, finalScorePct, teacherNotes, session.id);
+    await tx
+      .prepare(
+        `UPDATE exam_sessions
+         SET auto_score = ?, essay_score = ?, final_score = ?, essay_graded = ?, teacher_notes = ?
+         WHERE id = ?`
+      )
+      .run(autoScorePct, essayScorePct, finalScorePct, true, teacherNotes, session.id);
 
     return {
       id: Number(session.id),
@@ -2152,34 +2278,34 @@ export function gradeSessionEssays(
   });
 }
 
-export function deleteStudentSession(
+export async function deleteStudentSession(
   teacherId: number,
   sessionId: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const session = db
+  const session = (await db
     .prepare('SELECT id, exam_id FROM exam_sessions WHERE id = ?')
-    .get(sessionId) as { id: number; exam_id: number } | undefined;
+    .get(sessionId)) as { id: number; exam_id: number } | undefined;
   if (!session) throw new Error('Sesi tidak ditemukan.');
 
   const exam = isSuperAdmin
-    ? db.prepare('SELECT id FROM exams WHERE id = ?').get(session.exam_id)
-    : db
+    ? await db.prepare('SELECT id FROM exams WHERE id = ?').get(session.exam_id)
+    : await db
         .prepare('SELECT id FROM exams WHERE id = ? AND teacher_id = ?')
         .get(session.exam_id, teacherId);
   if (!exam) throw new Error('Anda tidak memiliki akses.');
 
-  db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(sessionId);
+  await db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(sessionId);
 }
 
-export function getTeacherViolationLogs(
+export async function getTeacherViolationLogs(
   teacherId: number,
   examIdFilter?: number,
   isSuperAdmin = false
 ) {
   const db = getDb();
-  const teacherExams = listTeacherExams(teacherId, isSuperAdmin);
+  const teacherExams = await listTeacherExams(teacherId, isSuperAdmin);
   const examIds = teacherExams
     .filter((e) => !examIdFilter || e.id === examIdFilter)
     .map((e) => e.id);
@@ -2189,7 +2315,7 @@ export function getTeacherViolationLogs(
   }
 
   const placeholders = examIds.map(() => '?').join(',');
-  const logs = db
+  const logs = (await db
     .prepare(
       `SELECT v.*, u.name AS student_name, u.username AS student_username, u.class_name AS student_class,
               e.title AS exam_title, e.exam_code AS exam_code
@@ -2199,7 +2325,7 @@ export function getTeacherViolationLogs(
        WHERE v.exam_id IN (${placeholders})
        ORDER BY v.id DESC`
     )
-    .all(...examIds) as any[];
+    .all(...examIds)) as any[];
 
   return {
     exams: teacherExams,
@@ -2211,7 +2337,7 @@ export function getTeacherViolationLogs(
       violationType: String(l.violation_type),
       description: String(l.description),
       actionTaken: String(l.action_taken),
-      occurredAt: String(l.occurred_at),
+      occurredAt: toIso(l.occurred_at),
       studentName: String(l.student_name || 'Siswa'),
       studentUsername: String(l.student_username || '-'),
       studentClass: String(l.student_class || '-'),
@@ -2221,11 +2347,11 @@ export function getTeacherViolationLogs(
   };
 }
 
-export function getSchoolSettings() {
+export async function getSchoolSettings() {
   const db = getDb();
-  const existing = db
+  const existing = (await db
     .prepare('SELECT * FROM school_settings ORDER BY id ASC LIMIT 1')
-    .get() as any;
+    .get()) as any;
 
   if (existing) {
     return {
@@ -2234,12 +2360,12 @@ export function getSchoolSettings() {
       examTheme: String(existing.exam_theme),
       academicYear: String(existing.academic_year),
       footerText: String(existing.footer_text || '© Fikrul MKC · MKC CBT'),
-      updatedAt: String(existing.updated_at),
+      updatedAt: toIso(existing.updated_at),
     };
   }
 
   const now = new Date().toISOString();
-  const info = db
+  const info = await db
     .prepare(
       `INSERT INTO school_settings (school_name, exam_theme, academic_year, footer_text, updated_at)
        VALUES ('SDN 09 SADANIANG', 'Tes Akhir Semester', 'Tahun Pelajaran 2026/2027', '© Fikrul MKC · MKC CBT', ?)`
@@ -2256,46 +2382,52 @@ export function getSchoolSettings() {
   };
 }
 
-export function updateSchoolSettings(input: {
+export async function updateSchoolSettings(input: {
   schoolName: string;
   examTheme: string;
   academicYear: string;
 }) {
   const db = getDb();
-  const existing = getSchoolSettings();
+  const existing = await getSchoolSettings();
   const now = new Date().toISOString();
   const lockedFooter = existing.footerText || '© Fikrul MKC · MKC CBT';
 
-  db.prepare(
-    `UPDATE school_settings
-     SET school_name = ?, exam_theme = ?, academic_year = ?, footer_text = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    input.schoolName.trim(),
-    input.examTheme.trim(),
-    input.academicYear.trim(),
-    lockedFooter,
-    now,
-    existing.id
-  );
+  await db
+    .prepare(
+      `UPDATE school_settings
+       SET school_name = ?, exam_theme = ?, academic_year = ?, footer_text = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(
+      input.schoolName.trim(),
+      input.examTheme.trim(),
+      input.academicYear.trim(),
+      lockedFooter,
+      now,
+      existing.id
+    );
 
   return getSchoolSettings();
 }
 
-export function getPublicPortalInfo() {
+export async function getPublicPortalInfo() {
   const db = getDb();
-  const settings = getSchoolSettings();
-  const studentRows = db
-    .prepare("SELECT class_name FROM users WHERE role = 'siswa'")
-    .all() as Array<{ class_name: string }>;
-  const examCountRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM exams WHERE is_published = 1')
-    .get() as { cnt: number };
-  const completedCountRow = db
-    .prepare(
-      "SELECT COUNT(*) AS cnt FROM exam_sessions WHERE status IN ('submitted', 'timed_out')"
-    )
-    .get() as { cnt: number };
+  const [settings, studentRows, examCountRow, completedCountRow, hasAdmin] =
+    await Promise.all([
+      getSchoolSettings(),
+      db
+        .prepare("SELECT class_name FROM users WHERE role = 'siswa'")
+        .all() as Promise<Array<{ class_name: string }>>,
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM exams WHERE is_published = ?')
+        .get(true) as Promise<{ cnt: number | string }>,
+      db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM exam_sessions WHERE status IN ('submitted', 'timed_out')"
+        )
+        .get() as Promise<{ cnt: number | string }>,
+      hasSuperAdminAccount(db),
+    ]);
 
   const classSet = new Set<string>();
   for (const s of studentRows) {
@@ -2304,7 +2436,7 @@ export function getPublicPortalInfo() {
   }
 
   const hasEnvAdmin = Boolean(process.env.SUPER_ADMIN_PASSWORD?.trim());
-  const needsAdminSetup = !hasEnvAdmin && !hasSuperAdminAccount();
+  const needsAdminSetup = !hasEnvAdmin && !hasAdmin;
 
   return {
     schoolName: settings.schoolName,

@@ -18,7 +18,7 @@ export interface AuthRequest extends Request {
   authUser?: AuthenticatedUser;
 }
 
-export const requireAuth = (
+export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
@@ -43,7 +43,7 @@ export const requireAuth = (
         .json({ error: 'Sesi telah kedaluwarsa. Silakan masuk kembali.' });
     }
 
-    const user = getUserById(payload.userId);
+    const user = await getUserById(payload.userId);
     if (!user) {
       return res
         .status(401)

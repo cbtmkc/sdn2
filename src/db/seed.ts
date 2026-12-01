@@ -1,4 +1,4 @@
-import { getDb, initDb } from './sqlite.ts';
+import { getDb, initDb } from './database.ts';
 import {
   getSchoolSettings,
   syncEnvSuperAdminIfConfigured,
@@ -6,11 +6,11 @@ import {
 
 let seedPromise: Promise<void> | null = null;
 
-export function seedInitialDemoContent(ownerUserId: number): void {
+export async function seedInitialDemoContent(ownerUserId: number): Promise<void> {
   const db = getDb();
-  const qCountRow = db
+  const qCountRow = (await db
     .prepare('SELECT COUNT(*) AS cnt FROM questions')
-    .get() as { cnt: number };
+    .get()) as { cnt: number | string } | undefined;
   if (Number(qCountRow?.cnt) > 0) {
     return;
   }
@@ -112,7 +112,7 @@ export function seedInitialDemoContent(ownerUserId: number): void {
   );
   const createdQIds: number[] = [];
   for (const q of sampleQuestions) {
-    const info = insertQ.run(
+    const info = await insertQ.run(
       ownerUserId,
       q.subject,
       q.type,
@@ -127,11 +127,11 @@ export function seedInitialDemoContent(ownerUserId: number): void {
     createdQIds.push(Number(info.lastInsertRowid));
   }
 
-  const existingExam = db
+  const existingExam = await db
     .prepare("SELECT id FROM exams WHERE exam_code = 'UJIAN2026'")
     .get();
   if (!existingExam) {
-    const examInfo = db
+    const examInfo = await db
       .prepare(
         `INSERT INTO exams (
           teacher_id, title, subject, exam_code, description, duration_minutes,
@@ -139,7 +139,7 @@ export function seedInitialDemoContent(ownerUserId: number): void {
           allow_student_view_result, is_published, require_fullscreen, detect_tab_switch,
           detect_window_blur, block_copy_paste, max_violations, violation_action,
           proctor_pin, target_classes_json, created_at
-        ) VALUES (?, ?, ?, 'UJIAN2026', ?, 45, ?, ?, ?, 75, 0, 0, 1, 1, 1, 1, 1, 1, 3, 'suspend', '998877', '[]', ?)`
+        ) VALUES (?, ?, ?, 'UJIAN2026', ?, 45, ?, ?, ?, 75, ?, ?, ?, ?, ?, ?, ?, ?, 3, 'suspend', '998877', '[]', ?)`
       )
       .run(
         ownerUserId,
@@ -149,6 +149,14 @@ export function seedInitialDemoContent(ownerUserId: number): void {
         startTime,
         endTime,
         createdQIds.length,
+        false,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
         nowIso
       );
 
@@ -156,16 +164,16 @@ export function seedInitialDemoContent(ownerUserId: number): void {
     const linkStmt = db.prepare(
       'INSERT INTO exam_questions (exam_id, question_id, order_index) VALUES (?, ?, ?)'
     );
-    createdQIds.forEach((qId, idx) => {
-      linkStmt.run(examId, qId, idx);
-    });
+    for (let idx = 0; idx < createdQIds.length; idx += 1) {
+      await linkStmt.run(examId, createdQIds[idx], idx);
+    }
   }
 }
 
 async function runSeed(): Promise<void> {
   await initDb();
   getDb();
-  getSchoolSettings();
+  await getSchoolSettings();
   await syncEnvSuperAdminIfConfigured();
 }
 
@@ -174,7 +182,7 @@ export async function ensureSeeded(): Promise<void> {
     seedPromise = runSeed().catch((err) => {
       seedPromise = null;
       console.error('Database seed failed:', err);
-      throw new Error('Gagal menyiapkan database Node.js CBT.', { cause: err });
+      throw new Error('Gagal menyiapkan database CBT.', { cause: err });
     });
   }
   return seedPromise;

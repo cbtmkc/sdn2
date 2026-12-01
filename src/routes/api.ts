@@ -329,9 +329,9 @@ export function createApiRouter() {
   });
 
   // Public portal status
-  router.get('/public/portal-info', (_req: Request, res: Response) => {
+  router.get('/public/portal-info', async (_req: Request, res: Response) => {
     try {
-      res.json(getPublicPortalInfo());
+      res.json(await getPublicPortalInfo());
     } catch (err) {
       sendError(res, err, 500);
     }
@@ -340,7 +340,7 @@ export function createApiRouter() {
   // One-time initial Super Admin setup (only unlocked when no env password & no admin exists)
   router.post('/auth/setup-admin', async (req: Request, res: Response) => {
     try {
-      if (process.env.SUPER_ADMIN_PASSWORD?.trim() || hasSuperAdminAccount()) {
+      if (process.env.SUPER_ADMIN_PASSWORD?.trim() || (await hasSuperAdminAccount())) {
         return res.status(409).json({
           error: 'Akun Super Admin sudah dikonfigurasi dan dikunci.',
         });
@@ -367,7 +367,7 @@ export function createApiRouter() {
       }
 
       const admin = await claimInitialSuperAdmin({ username, name, password });
-      seedInitialDemoContent(admin.id);
+      await seedInitialDemoContent(admin.id);
 
       const token = signSessionToken({
         userId: admin.id,
@@ -421,7 +421,7 @@ export function createApiRouter() {
         });
       }
 
-      const user = getUserByUsername(cleanUsername);
+      const user = await getUserByUsername(cleanUsername);
       if (!user) {
         return res.status(401).json({
           error:
@@ -484,7 +484,7 @@ export function createApiRouter() {
       let initialExamLookup = null;
       const cleanCode = normalizeExamCode(req.body?.examCode || '');
       if (user.role === 'siswa' && cleanCode) {
-        initialExamLookup = lookupExamByCodeForStudent(
+        initialExamLookup = await lookupExamByCodeForStudent(
           cleanCode,
           user.id,
           user.role
@@ -528,9 +528,9 @@ export function createApiRouter() {
     '/admin/school-settings',
     requireAuth,
     requireRole('super_admin'),
-    (_req: AuthRequest, res: Response) => {
+    async (_req: AuthRequest, res: Response) => {
       try {
-        res.json({ settings: getSchoolSettings() });
+        res.json({ settings: await getSchoolSettings() });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -542,7 +542,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const schoolName = sanitizeText(req.body?.schoolName, 120);
         const examTheme = sanitizeText(req.body?.examTheme, 120);
@@ -557,7 +557,7 @@ export function createApiRouter() {
             error: 'Tema ujian wajib diisi (minimal 2 karakter).',
           });
         }
-        const settings = updateSchoolSettings({
+        const settings = await updateSchoolSettings({
           schoolName,
           examTheme,
           academicYear,
@@ -644,9 +644,9 @@ export function createApiRouter() {
     '/admin/teachers',
     requireAuth,
     requireRole('super_admin'),
-    (_req: AuthRequest, res: Response) => {
+    async (_req: AuthRequest, res: Response) => {
       try {
-        res.json({ teachers: listTeachers() });
+        res.json({ teachers: await listTeachers() });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -703,10 +703,10 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
-        deleteTeacherAccount(id);
+        await deleteTeacherAccount(id);
         res.json({ success: true });
       } catch (err) {
         sendError(res, err, 400);
@@ -719,10 +719,10 @@ export function createApiRouter() {
     '/teacher/dashboard',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const isSuper = req.authUser!.role === 'super_admin';
-        res.json(getTeacherDashboardData(req.authUser!.id, isSuper));
+        res.json(await getTeacherDashboardData(req.authUser!.id, isSuper));
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -733,9 +733,9 @@ export function createApiRouter() {
     '/teacher/students',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (_req: AuthRequest, res: Response) => {
+    async (_req: AuthRequest, res: Response) => {
       try {
-        res.json({ students: listStudents() });
+        res.json({ students: await listStudents() });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -820,10 +820,10 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
-        deleteStudentAccount(id);
+        await deleteStudentAccount(id);
         res.json({ success: true });
       } catch (err) {
         sendError(res, err, 400);
@@ -835,9 +835,9 @@ export function createApiRouter() {
     '/teacher/classes',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (_req: AuthRequest, res: Response) => {
+    async (_req: AuthRequest, res: Response) => {
       try {
-        res.json({ classes: listStudentClasses() });
+        res.json({ classes: await listStudentClasses() });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -849,10 +849,10 @@ export function createApiRouter() {
     '/teacher/questions',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const isSuper = req.authUser!.role === 'super_admin';
-        res.json({ questions: listTeacherQuestions(req.authUser!.id, isSuper) });
+        res.json({ questions: await listTeacherQuestions(req.authUser!.id, isSuper) });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -864,10 +864,10 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const payload = validateQuestionPayload(req.body);
-        const question = createQuestion(req.authUser!.id, payload);
+        const question = await createQuestion(req.authUser!.id, payload);
         res.status(201).json({ question });
       } catch (err) {
         sendError(res, err, 400);
@@ -880,7 +880,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const rawItems = Array.isArray(req.body?.questions)
           ? req.body.questions
@@ -900,7 +900,7 @@ export function createApiRouter() {
             );
           }
         });
-        const created = createQuestionsBatch(req.authUser!.id, validated);
+        const created = await createQuestionsBatch(req.authUser!.id, validated);
         return res.json({ importedCount: created.length, questions: created });
       } catch (err) {
         return sendError(res, err, 400);
@@ -913,12 +913,12 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const payload = validateQuestionPayload(req.body);
         const isSuper = req.authUser!.role === 'super_admin';
-        const question = updateQuestion(req.authUser!.id, id, payload, isSuper);
+        const question = await updateQuestion(req.authUser!.id, id, payload, isSuper);
         res.json({ question });
       } catch (err) {
         sendError(res, err, 400);
@@ -931,11 +931,11 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const isSuper = req.authUser!.role === 'super_admin';
-        deleteQuestion(req.authUser!.id, id, isSuper);
+        await deleteQuestion(req.authUser!.id, id, isSuper);
         res.json({ success: true });
       } catch (err) {
         sendError(res, err, 400);
@@ -948,10 +948,10 @@ export function createApiRouter() {
     '/teacher/exams',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const isSuper = req.authUser!.role === 'super_admin';
-        res.json({ exams: listTeacherExams(req.authUser!.id, isSuper) });
+        res.json({ exams: await listTeacherExams(req.authUser!.id, isSuper) });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -963,10 +963,10 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const payload = validateExamPayload(req.body);
-        const exam = createExam(req.authUser!.id, payload);
+        const exam = await createExam(req.authUser!.id, payload);
         res.status(201).json({ exam });
       } catch (err) {
         sendError(res, err, 400);
@@ -979,12 +979,12 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const payload = validateExamPayload(req.body);
         const isSuper = req.authUser!.role === 'super_admin';
-        const exam = updateExam(req.authUser!.id, id, payload, isSuper);
+        const exam = await updateExam(req.authUser!.id, id, payload, isSuper);
         res.json({ exam });
       } catch (err) {
         sendError(res, err, 400);
@@ -997,11 +997,11 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const isSuper = req.authUser!.role === 'super_admin';
-        deleteExam(req.authUser!.id, id, isSuper);
+        await deleteExam(req.authUser!.id, id, isSuper);
         res.json({ success: true });
       } catch (err) {
         sendError(res, err, 400);
@@ -1014,14 +1014,14 @@ export function createApiRouter() {
     '/teacher/results',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const examIdFilter = req.query.examId
           ? Number(req.query.examId)
           : undefined;
         const isSuper = req.authUser!.role === 'super_admin';
         res.json(
-          getTeacherResults(
+          await getTeacherResults(
             req.authUser!.id,
             Number.isInteger(examIdFilter) ? examIdFilter : undefined,
             isSuper
@@ -1037,11 +1037,11 @@ export function createApiRouter() {
     '/teacher/results/:id',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const isSuper = req.authUser!.role === 'super_admin';
-        res.json(getTeacherSessionDetail(req.authUser!.id, id, isSuper));
+        res.json(await getTeacherSessionDetail(req.authUser!.id, id, isSuper));
       } catch (err) {
         sendError(res, err, 400);
       }
@@ -1053,7 +1053,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const rawGrades = Array.isArray(req.body?.grades) ? req.body.grades : [];
@@ -1063,7 +1063,7 @@ export function createApiRouter() {
         }));
         const teacherNotes = sanitizeText(req.body?.teacherNotes || '', 1000);
         const isSuper = req.authUser!.role === 'super_admin';
-        const session = gradeSessionEssays(
+        const session = await gradeSessionEssays(
           req.authUser!.id,
           id,
           grades,
@@ -1082,11 +1082,11 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const isSuper = req.authUser!.role === 'super_admin';
-        const session = unlockSessionByTeacher(req.authUser!.id, id, isSuper);
+        const session = await unlockSessionByTeacher(req.authUser!.id, id, isSuper);
         res.json({ session });
       } catch (err) {
         sendError(res, err, 400);
@@ -1099,11 +1099,11 @@ export function createApiRouter() {
     requireAuth,
     requireRole('super_admin', 'guru'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const id = parseNumericId(req.params.id);
         const isSuper = req.authUser!.role === 'super_admin';
-        deleteStudentSession(req.authUser!.id, id, isSuper);
+        await deleteStudentSession(req.authUser!.id, id, isSuper);
         res.json({ success: true });
       } catch (err) {
         sendError(res, err, 400);
@@ -1115,14 +1115,14 @@ export function createApiRouter() {
     '/teacher/violations',
     requireAuth,
     requireRole('super_admin', 'guru'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const examIdFilter = req.query.examId
           ? Number(req.query.examId)
           : undefined;
         const isSuper = req.authUser!.role === 'super_admin';
         res.json(
-          getTeacherViolationLogs(
+          await getTeacherViolationLogs(
             req.authUser!.id,
             Number.isInteger(examIdFilter) ? examIdFilter : undefined,
             isSuper
@@ -1140,7 +1140,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const code = normalizeExamCode(req.body?.examCode);
         if (!code) {
@@ -1149,7 +1149,7 @@ export function createApiRouter() {
             .json({ error: 'Masukkan kode ujian terlebih dahulu.' });
         }
         return res.json(
-          lookupExamByCodeForStudent(
+          await lookupExamByCodeForStudent(
             code,
             req.authUser!.id,
             req.authUser!.role
@@ -1165,9 +1165,9 @@ export function createApiRouter() {
     '/student/history',
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
-        res.json({ history: getStudentHistory(req.authUser!.id) });
+        res.json({ history: await getStudentHistory(req.authUser!.id) });
       } catch (err) {
         sendError(res, err, 500);
       }
@@ -1179,11 +1179,11 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const examId = parseNumericId(req.params.id);
         res.json(
-          startOrResumeStudentSession(
+          await startOrResumeStudentSession(
             examId,
             req.authUser!.id,
             req.authUser!.role
@@ -1200,7 +1200,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const sessionId = parseNumericId(req.params.id);
         const rawAnswers = Array.isArray(req.body?.answers)
@@ -1213,7 +1213,7 @@ export function createApiRouter() {
             isFlagged: Boolean(a?.isFlagged),
           }))
           .filter((a: any) => Number.isInteger(a.questionId) && a.questionId > 0);
-        res.json(autosaveStudentAnswers(sessionId, req.authUser!.id, items));
+        res.json(await autosaveStudentAnswers(sessionId, req.authUser!.id, items));
       } catch (err) {
         sendError(res, err, 400);
       }
@@ -1225,7 +1225,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const sessionId = parseNumericId(req.params.id);
         const violationType =
@@ -1234,7 +1234,7 @@ export function createApiRouter() {
           sanitizeText(req.body?.description, 500) ||
           'Terdeteksi aktivitas meninggalkan halaman ujian.';
         res.json(
-          recordStudentViolation(sessionId, req.authUser!.id, {
+          await recordStudentViolation(sessionId, req.authUser!.id, {
             violationType,
             description,
           })
@@ -1250,14 +1250,16 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const sessionId = parseNumericId(req.params.id);
         const pin = sanitizeText(req.body?.pin, 32);
         if (!pin) {
           return res.status(400).json({ error: 'Masukkan PIN verifikasi guru.' });
         }
-        return res.json(verifyProctorPinAndUnlock(sessionId, req.authUser!.id, pin));
+        return res.json(
+          await verifyProctorPinAndUnlock(sessionId, req.authUser!.id, pin)
+        );
       } catch (err) {
         return sendError(res, err, 400);
       }
@@ -1269,7 +1271,7 @@ export function createApiRouter() {
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
     requireCsrf,
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const sessionId = parseNumericId(req.params.id);
         const rawAnswers = Array.isArray(req.body?.answers)
@@ -1286,7 +1288,9 @@ export function createApiRouter() {
                 (a: any) => Number.isInteger(a.questionId) && a.questionId > 0
               )
           : undefined;
-        res.json(submitStudentExam(sessionId, req.authUser!.id, finalAnswers));
+        res.json(
+          await submitStudentExam(sessionId, req.authUser!.id, finalAnswers)
+        );
       } catch (err) {
         sendError(res, err, 400);
       }
@@ -1297,10 +1301,10 @@ export function createApiRouter() {
     '/student/sessions/:id/result',
     requireAuth,
     requireRole('siswa', 'guru', 'super_admin'),
-    (req: AuthRequest, res: Response) => {
+    async (req: AuthRequest, res: Response) => {
       try {
         const sessionId = parseNumericId(req.params.id);
-        res.json(getStudentSessionResult(sessionId, req.authUser!.id));
+        res.json(await getStudentSessionResult(sessionId, req.authUser!.id));
       } catch (err) {
         sendError(res, err, 400);
       }
